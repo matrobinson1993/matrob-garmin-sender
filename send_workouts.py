@@ -13,7 +13,8 @@ Environment:
   MODE        "send" (default), "login" (just test the login),
               "push_week" (send the next 7 days' workouts to your watch; runs daily),
               "clean_sent" (delete every workout this app sent) or
-              "clean_all" (delete every workout in your Garmin workouts library)
+              "clean_all" (delete every workout in your Garmin workouts library),
+              "fetch_runs" (download your recent finished runs so the app can review them)
   JOB         job id; reads inbox/<JOB>.json, writes results/<JOB>.json
   MFA_CODE    Garmin verification code, when a previous run asked for one
 """
@@ -28,6 +29,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 INBOX, RESULTS, STATE = ROOT / "inbox", ROOT / "results", ROOT / "state"
+ACTIVITIES = ROOT / "activities"   # finished runs downloaded for the app (kept to the newest few)
+KEEP_RUNS = 12
 LOGIN_DIR = Path(os.path.expanduser("~/.garminconnect"))        # kept between runs by actions/cache
 PENDING = Path(os.path.expanduser("~/.garmin-pending/mfa.json"))  # half-finished 2-step login
 os.environ.setdefault("GARMINTOKENS", str(LOGIN_DIR))
@@ -386,6 +389,95 @@ def cleanup(api, scope):
     return {"status": "ok" if not failed or removed else "error", "removed": removed, "failed": len(failed), "message": msg}
 
 
+RUN_TYPES = {"running", "trail_running", "treadmill_running", "track_running", "virtual_run", "indoor_running", "street_running", "ultra_run"}
+
+
+def fetch_runs(api, days=10):
+    """Download the original files of your recent finished runs into activities/ (read-only on Garmin's side)."""
+    today = local_today()
+    start = (today - dt.timedelta(days=days)).isoformat()
+    acts = call(api.get_activities_by_date, start, today.isoformat()) or []
+    runs = []
+    for a in acts:
+        t = ((a.get("activityType") or {}).get("typeKey") or "").lower()
+        if t in RUN_TYPES or "running" in t or t.endswith("_run"):
+            runs.append(a)
+    runs.sort(key=lambda a: a.get("startTimeLocal") or "", reverse=True)
+    runs = runs[:KEEP_RUNS]
+    ACTIVITIES.mkdir(exist_ok=True)
+    out = []
+    for a in runs:
+        aid = a.get("activityId")
+        if aid is None:
+            continue
+        item = {"id": str(aid), "name": a.get("activityName") or "Run", "start": a.get("startTimeLocal"),
+                "distance": a.get("distance"), "duration": a.get("duration")}
+        have = next((f for f in ACTIVITIES.glob(f"{aid}.*") if f.suffix in (".fit", ".tcx")), None)
+        if have:
+            item["file"] = have.name
+            out.append(item)
+            continue
+        try:
+            data, ext = _download_activity(api, aid)
+            (ACTIVITIES / f"{aid}.{ext}").write_bytes(data)
+            item["file"] = f"{aid}.{ext}"
+        except Exception as e:
+            item["error"] = clean(e)[:120]
+        out.append(item)
+    # keep only the newest runs in the repository
+    keep = {i["file"] for i in out if i.get("file")}
+    for f in ACTIVITIES.glob("*"):
+        if f.suffix in (".fit", ".tcx") and f.name not in keep:
+            f.unlink(missing_ok=True)
+    got = [i for i in out if i.get("file")]
+    if not out:
+        return {"status": "ok", "runs": [], "message": f"No runs found in the last {days} days. Sync your watch with the Garmin Connect app and try again."}
+    if not got:
+        return {"status": "error", "runs": [], "message": "Found your runs but couldn't download them: " + (out[0].get("error") or "unknown error")}
+    return {"status": "ok", "runs": got, "message": f"Found {len(got)} recent run{'s' if len(got) != 1 else ''}."}
+
+
+def _download_activity(api, aid):
+    """Original file (a zip holding the .fit) when possible, otherwise TCX. Returns (bytes, extension)."""
+    import io
+    import zipfile
+    fmt_holder = getattr(api, "ActivityDownloadFormat", None)
+    if fmt_holder is None:
+        try:
+            from garminconnect import Garmin
+            fmt_holder = Garmin.ActivityDownloadFormat
+        except Exception:
+            fmt_holder = None
+    tries = []
+    if fmt_holder is not None and hasattr(fmt_holder, "ORIGINAL"):
+        tries.append(("orig", fmt_holder.ORIGINAL))
+    if fmt_holder is not None and hasattr(fmt_holder, "TCX"):
+        tries.append(("tcx", fmt_holder.TCX))
+    if not tries:
+        tries.append(("default", None))
+    last = None
+    for kind, fmt in tries:
+        try:
+            raw = call(api.download_activity, aid, fmt) if fmt is not None else call(api.download_activity, aid)
+            if raw[:2] == b"PK":      # a zip: take the .fit (or .tcx) inside
+                with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                    for n in z.namelist():
+                        if n.lower().endswith(".fit"):
+                            return z.read(n), "fit"
+                    for n in z.namelist():
+                        if n.lower().endswith(".tcx"):
+                            return z.read(n), "tcx"
+                raise RuntimeError("the download had no activity file in it")
+            if raw[8:12] == b".FIT":
+                return raw, "fit"
+            if raw.lstrip()[:5] == b"<?xml":
+                return raw, "tcx"
+            raise RuntimeError("unrecognised activity file")
+        except Exception as e:
+            last = e
+    raise last
+
+
 TEMPLATE_REPO = "matrobinson1993/matrob-garmin-sender"   # the shared public template: never send from it
 
 
@@ -419,6 +511,8 @@ def main():
     try:
         if mode in ("clean_sent", "clean_all"):
             result = cleanup(api, "all" if mode == "clean_all" else "sent")
+        elif mode == "fetch_runs":
+            result = fetch_runs(api)
         elif mode == "push_week":
             sent_path = STATE / "sent.json"
             sent = json.loads(sent_path.read_text()) if sent_path.exists() else []
