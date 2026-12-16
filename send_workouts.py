@@ -392,6 +392,25 @@ def cleanup(api, scope):
 RUN_TYPES = {"running", "trail_running", "treadmill_running", "track_running", "virtual_run", "indoor_running", "street_running", "ultra_run"}
 
 
+def fetch_profile(api, days=14):
+    """Read your recent resting heart rate from Garmin (read-only). Used by the app to set heart-rate zones."""
+    today = local_today()
+    vals = []
+    for i in range(days):
+        d = (today - dt.timedelta(days=i)).isoformat()
+        try:
+            h = call(api.get_heart_rates, d) or {}
+            v = h.get("restingHeartRate")
+            if isinstance(v, (int, float)) and 25 < v < 120:
+                vals.append(int(v))
+        except Exception:
+            continue
+    if not vals:
+        return {"status": "error", "message": "Garmin didn't return a resting heart rate. Wear the watch overnight, or enter it by hand."}
+    vals.sort()
+    return {"status": "ok", "restingHr": vals[len(vals) // 2], "days": len(vals), "low": vals[0], "high": vals[-1]}
+
+
 def fetch_runs(api, days=10, keep_n=KEEP_RUNS):
     """Download the original files of your recent finished runs into activities/ (read-only on Garmin's side)."""
     today = local_today()
@@ -511,6 +530,8 @@ def main():
     try:
         if mode in ("clean_sent", "clean_all"):
             result = cleanup(api, "all" if mode == "clean_all" else "sent")
+        elif mode == "fetch_profile":
+            result = fetch_profile(api)
         elif mode == "fetch_runs" or mode.startswith("fetch_runs:"):
             m = re.match(r"fetch_runs:(\d+)$", mode)   # "fetch_runs:56" = first sync, reach back 56 days
             days = min(max(int(m.group(1)) if m else 10, 1), 190)
