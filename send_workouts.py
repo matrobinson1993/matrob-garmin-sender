@@ -511,13 +511,10 @@ def main():
     try:
         if mode in ("clean_sent", "clean_all"):
             result = cleanup(api, "all" if mode == "clean_all" else "sent")
-        elif mode == "fetch_runs":
-            try:
-                opts = json.loads((INBOX / f"{job}.json").read_text())
-            except Exception:
-                opts = {}
-            days = min(max(int(opts.get("days") or 10), 1), 70)   # a first sync can reach back up to 10 weeks
-            result = fetch_runs(api, days, max(KEEP_RUNS, min(int(opts.get("keep") or KEEP_RUNS), 60)))
+        elif mode == "fetch_runs" or mode.startswith("fetch_runs:"):
+            m = re.match(r"fetch_runs:(\d+)$", mode)   # "fetch_runs:56" = first sync, reach back 56 days
+            days = min(max(int(m.group(1)) if m else 10, 1), 70)
+            result = fetch_runs(api, days, 60 if days > 10 else KEEP_RUNS)
         elif mode == "push_week":
             sent_path = STATE / "sent.json"
             sent = json.loads(sent_path.read_text()) if sent_path.exists() else []
