@@ -411,6 +411,107 @@ def fetch_profile(api, days=14):
     return {"status": "ok", "restingHr": vals[len(vals) // 2], "days": len(vals), "low": vals[0], "high": vals[-1]}
 
 
+def _num(v, nd=1):
+    try:
+        if v is None:
+            return None
+        return round(float(v), nd)
+    except Exception:
+        return None
+
+
+def fetch_wellness(api, days=7):
+    """Daily sleep, HRV, resting heart rate, body battery, stress and training readiness, plus VO2max and race predictions.
+    Read-only. Every call is optional: whatever your watch and account provide is returned, the rest is skipped."""
+    import time
+    today = local_today()
+    rows, notes = {}, set()
+    for i in range(days):
+        d = (today - dt.timedelta(days=i)).isoformat()
+        row = {}
+        try:
+            sl = call(api.get_sleep_data, d) or {}
+            dto = sl.get("dailySleepDTO") or {}
+            if dto.get("sleepTimeSeconds"):
+                row["sleepH"] = _num(dto["sleepTimeSeconds"] / 3600, 2)
+                row["deepH"] = _num((dto.get("deepSleepSeconds") or 0) / 3600, 2)
+                row["remH"] = _num((dto.get("remSleepSeconds") or 0) / 3600, 2)
+            sc = ((dto.get("sleepScores") or {}).get("overall") or {}).get("value")
+            if sc is not None:
+                row["sleepScore"] = _num(sc, 0)
+            if sl.get("avgOvernightHrv") is not None:
+                row["hrv"] = _num(sl.get("avgOvernightHrv"), 0)
+            if sl.get("restingHeartRate") is not None:
+                row["rhr"] = _num(sl.get("restingHeartRate"), 0)
+        except Exception as e:
+            notes.add("sleep: " + clean(e)[:60])
+        try:
+            h = (call(api.get_hrv_data, d) or {}).get("hrvSummary") or {}
+            if h.get("lastNightAvg") is not None:
+                row["hrv"] = _num(h.get("lastNightAvg"), 0)
+            if h.get("weeklyAvg") is not None:
+                row["hrvWeek"] = _num(h.get("weeklyAvg"), 0)
+            b = h.get("baseline") or {}
+            if b.get("balancedLow") is not None:
+                row["hrvLow"] = _num(b.get("balancedLow"), 0)
+                row["hrvHigh"] = _num(b.get("balancedUpper"), 0)
+            if h.get("status"):
+                row["hrvStatus"] = str(h["status"]).lower()
+        except Exception as e:
+            notes.add("hrv: " + clean(e)[:60])
+        if "rhr" not in row:
+            try:
+                v = (call(api.get_heart_rates, d) or {}).get("restingHeartRate")
+                if v:
+                    row["rhr"] = _num(v, 0)
+            except Exception as e:
+                notes.add("heart rate: " + clean(e)[:60])
+        try:
+            st = call(api.get_stress_data, d) or {}
+            if st.get("avgStressLevel") is not None and st.get("avgStressLevel") >= 0:
+                row["stress"] = _num(st.get("avgStressLevel"), 0)
+        except Exception as e:
+            notes.add("stress: " + clean(e)[:60])
+        try:
+            bb = call(api.get_body_battery, d, d) or []
+            vals = [x[1] for x in ((bb[0] or {}).get("bodyBatteryValuesArray") or []) if isinstance(x, (list, tuple)) and len(x) > 1 and x[1] is not None] if bb else []
+            if vals:
+                row["bbHigh"] = _num(max(vals), 0)
+                row["bbLow"] = _num(min(vals), 0)
+        except Exception as e:
+            notes.add("body battery: " + clean(e)[:60])
+        try:
+            tr = call(api.get_training_readiness, d)
+            tr = tr[0] if isinstance(tr, list) and tr else tr
+            if isinstance(tr, dict) and tr.get("score") is not None:
+                row["readiness"] = _num(tr.get("score"), 0)
+        except Exception as e:
+            notes.add("readiness: " + clean(e)[:60])
+        if row:
+            rows[d] = row
+        time.sleep(0.2)
+    metrics = {}
+    try:
+        mm = call(api.get_max_metrics, today.isoformat())
+        mm = mm[0] if isinstance(mm, list) and mm else mm
+        g = (mm or {}).get("generic") or {}
+        v = g.get("vo2MaxPreciseValue") or g.get("vo2MaxValue")
+        if v:
+            metrics["vo2max"] = _num(v, 1)
+    except Exception as e:
+        notes.add("vo2max: " + clean(e)[:60])
+    try:
+        rp = call(api.get_race_predictions) or {}
+        rp = rp[0] if isinstance(rp, list) and rp else rp
+        for k, key in (("5k", "time5K"), ("10k", "time10K"), ("half", "timeHalfMarathon"), ("marathon", "timeMarathon")):
+            if rp.get(key):
+                metrics["race" + k] = int(rp[key])
+    except Exception as e:
+        notes.add("race predictions: " + clean(e)[:60])
+    return {"status": "ok" if (rows or metrics) else "error", "days": rows, "metrics": metrics, "notes": sorted(notes)[:6],
+            "message": "" if (rows or metrics) else "Garmin returned no sleep, HRV or other daily data."}
+
+
 def fetch_runs(api, days=10, keep_n=KEEP_RUNS):
     """Download the original files of your recent finished runs into activities/ (read-only on Garmin's side)."""
     today = local_today()
@@ -536,6 +637,10 @@ def main():
             m = re.match(r"fetch_runs:(\d+)$", mode)   # "fetch_runs:56" = first sync, reach back 56 days
             days = min(max(int(m.group(1)) if m else 10, 1), 190)
             result = fetch_runs(api, days, 150 if days > 10 else KEEP_RUNS)
+            try:   # daily watch data comes along with the runs; it never makes the run sync fail
+                result["wellness"] = fetch_wellness(api, min(max(days, 7), 42))
+            except Exception as e:
+                result["wellness"] = {"status": "error", "days": {}, "metrics": {}, "message": clean(e)[:120]}
         elif mode == "push_week":
             sent_path = STATE / "sent.json"
             sent = json.loads(sent_path.read_text()) if sent_path.exists() else []
