@@ -392,7 +392,7 @@ def cleanup(api, scope):
 RUN_TYPES = {"running", "trail_running", "treadmill_running", "track_running", "virtual_run", "indoor_running", "street_running", "ultra_run"}
 
 
-def fetch_runs(api, days=10):
+def fetch_runs(api, days=10, keep_n=KEEP_RUNS):
     """Download the original files of your recent finished runs into activities/ (read-only on Garmin's side)."""
     today = local_today()
     start = (today - dt.timedelta(days=days)).isoformat()
@@ -403,7 +403,7 @@ def fetch_runs(api, days=10):
         if t in RUN_TYPES or "running" in t or t.endswith("_run"):
             runs.append(a)
     runs.sort(key=lambda a: a.get("startTimeLocal") or "", reverse=True)
-    runs = runs[:KEEP_RUNS]
+    runs = runs[:keep_n]
     ACTIVITIES.mkdir(exist_ok=True)
     out = []
     for a in runs:
@@ -512,7 +512,12 @@ def main():
         if mode in ("clean_sent", "clean_all"):
             result = cleanup(api, "all" if mode == "clean_all" else "sent")
         elif mode == "fetch_runs":
-            result = fetch_runs(api)
+            try:
+                opts = json.loads((INBOX / f"{job}.json").read_text())
+            except Exception:
+                opts = {}
+            days = min(max(int(opts.get("days") or 10), 1), 70)   # a first sync can reach back up to 10 weeks
+            result = fetch_runs(api, days, max(KEEP_RUNS, min(int(opts.get("keep") or KEEP_RUNS), 60)))
         elif mode == "push_week":
             sent_path = STATE / "sent.json"
             sent = json.loads(sent_path.read_text()) if sent_path.exists() else []
